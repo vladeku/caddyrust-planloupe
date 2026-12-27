@@ -1,0 +1,1604 @@
+diff -ruN caddyrust/Cargo.toml caddyrust-changed/Cargo.toml
+--- caddyrust/Cargo.toml	2026-12-27 08:06:59
++++ caddyrust-changed/Cargo.toml	2026-12-27 08:30:54
+@@ -82,10 +82,6 @@
+ serde_json = { version = "1", features = ["float_roundtrip"] }
+ winit = "0.30"
+ 
+-[[example]]
+-name = "open_bench"
+-required-features = ["render"]
+-
+ [profile.release]
+ opt-level = 3
+ lto = true
+diff -ruN caddyrust/src/render/compile.rs caddyrust-changed/src/render/compile.rs
+--- caddyrust/src/render/compile.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/compile.rs	2026-12-27 08:30:55
+@@ -61,6 +61,7 @@
+         fonts: HashMap::new(),
+         stand_ins: HashMap::new(),
+         ttf_fonts: HashMap::new(),
++        fallback_font: None,
+         sheet,
+         pattern_scale: 1.0,
+         block_scale: 1.0,
+@@ -89,6 +90,9 @@
+         patterns: PatternTable::default(),
+         order: 0,
+     };
++    let fallback = options.fallback_font.as_ref().and_then(|name| compiler.memory_ttf(name));
++    compiler.fallback_font =
++        fallback.map(|(name, _)| TtfRef { name, path: std::path::PathBuf::new() });
+     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
+     let mut scene = compiler.scene;
+     scene.patterns = compiler.patterns.elements;
+@@ -237,8 +241,12 @@
+         skipped: Vec::new(),
+         fonts: Vec::new(),
+         missing_fonts: Vec::new(),
++        missing_letters: Default::default(),
+         dash_vertices: 0,
+         patterns: Vec::new(),
++        wholes: Vec::new(),
++        labels: Vec::new(),
++        windows: Vec::new(),
+         visual_style: visual,
+         model_lineweight_px_per_mm: options.model_lineweight_px_per_mm,
+         sheet_units_per_mm: if sheet {
+@@ -265,6 +273,8 @@
+     /// Parsed TrueType fonts, keyed by path. MText layout asks for advances
+     /// repeatedly, so parsing the file per call would dominate compile time.
+     ttf_fonts: HashMap<std::path::PathBuf, Option<fontdue::Font>>,
++    /// From [`CompileOptions::fallback_font`](super::CompileOptions::fallback_font).
++    fallback_font: Option<TtfRef>,
+     /// Layout tab. Lineweights are paper millimetres, and viewports open model space.
+     sheet: bool,
+     /// Extra multiplier for linetype lengths. Viewport contents use the
+@@ -694,8 +704,12 @@
+             skipped: Vec::new(),
+             fonts: Vec::new(),
+             missing_fonts: Vec::new(),
++            missing_letters: Default::default(),
+             dash_vertices: 0,
+             patterns: Vec::new(),
++            wholes: Vec::new(),
++            labels: Vec::new(),
++            windows: Vec::new(),
+             visual_style: self.scene.visual_style.clone(),
+             model_lineweight_px_per_mm: self.scene.model_lineweight_px_per_mm,
+             sheet_units_per_mm: self.scene.sheet_units_per_mm,
+@@ -908,21 +922,29 @@
+     }
+ 
+     /// Current length of the four primitive lists, for [`Self::stamp_order`].
+-    fn order_mark(&self) -> (usize, usize, usize, usize) {
++    fn order_mark(&self) -> (usize, usize, usize, usize, usize, usize) {
+         (
+             self.scene.strokes.len(),
+             self.scene.fills.len(),
+             self.scene.glyphs.len(),
+             self.scene.pictures.len(),
++            self.scene.wholes.len(),
++            self.scene.labels.len(),
+         )
+     }
+ 
+     /// Gives `rank` to the primitives pushed since `from` that have none yet.
+     /// Entities drawn inside this one (the children of an INSERT, the model
+     /// seen through a viewport) stamped theirs already and keep them.
+-    fn stamp_order(&mut self, rank: u32, from: (usize, usize, usize, usize)) {
++    fn stamp_order(&mut self, rank: u32, from: (usize, usize, usize, usize, usize, usize)) {
+         let scene = &mut self.scene;
+-        let (strokes, fills, glyphs, pictures) = from;
++        let (strokes, fills, glyphs, pictures, wholes, labels) = from;
++        for item in scene.labels.iter_mut().skip(labels).filter(|i| i.order == 0) {
++            item.order = rank;
++        }
++        for item in scene.wholes.iter_mut().skip(wholes).filter(|i| i.order == 0) {
++            item.order = rank;
++        }
+         for item in scene.strokes.iter_mut().skip(strokes).filter(|i| i.order == 0) {
+             item.order = rank;
+         }
+@@ -1612,6 +1634,7 @@
+         let fill_from = self.scene.fills.len();
+         let glyph_from = self.scene.glyphs.len();
+         let picture_from = self.scene.pictures.len();
++        let label_from = self.scene.labels.len();
+         let budget_before = self.budget.clone();
+         let mut low = Vector2::new(f64::INFINITY, f64::INFINITY);
+         let mut high = Vector2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+@@ -1635,7 +1658,17 @@
+         let saved_viewport = self.current_viewport.replace(viewport.common.handle);
+         // Model space starts outside any insert, whatever holds the viewport.
+         let saved_block_scale = std::mem::replace(&mut self.block_scale, 1.0);
++        let first = self.order + 1;
+         self.walk_block("*Model_Space", &Frame::model(), &to_paper, &[]);
++        if !self.measuring {
++            self.scene.windows.push(super::scene::Window {
++                handle: viewport.common.handle,
++                scale: scale.abs(),
++                orders: (first, self.order),
++                low,
++                high,
++            });
++        }
+         self.block_scale = saved_block_scale;
+         self.current_viewport = saved_viewport;
+         self.model_viewports += 1;
+@@ -1664,6 +1697,7 @@
+             &clip,
+             self.curve_samples,
+         );
++        clip_recent_labels(&mut self.scene, label_from, &clip);
+         // The walk was counted unclipped, which bounds it; the sheet keeps
+         // only the clipped picture, so charge that instead.
+         if let (Some(budget), Some(before)) = (self.budget.as_mut(), budget_before) {
+@@ -1974,6 +2008,7 @@
+             let fill_from = self.scene.fills.len();
+             let glyph_from = self.scene.glyphs.len();
+             let picture_from = self.scene.pictures.len();
++            let label_from = self.scene.labels.len();
+             for &(handle, entity) in handles.iter() {
+                 if path.is_empty() && self.child_outside_viewport(insert.common.handle, handle) {
+                     continue;
+@@ -1991,6 +2026,7 @@
+                     &polygon,
+                     self.curve_samples,
+                 );
++                clip_recent_labels(&mut self.scene, label_from, &polygon);
+             }
+         }
+         self.block_scale = saved_block_scale;
+@@ -2013,9 +2049,20 @@
+         transform: &Transform,
+         source: EntityRef,
+     ) {
+-        self.draw_label_with_transforms(
+-            label, style_name, entity, frame, transform, transform, source,
++        let placed = self.draw_label_with_transforms(
++            label, style_name, entity, frame, transform, transform, source.clone(),
+         );
++        if let Some(placed) = placed.filter(|placed| !self.measuring && !placed.text.trim().is_empty()) {
++            self.scene.labels.push(super::scene::Label {
++                text: placed.text,
++                start: placed.start,
++                along: placed.along,
++                up: placed.up,
++                stops: placed.stops,
++                source,
++                order: 0,
++            });
++        }
+     }
+ 
+     fn draw_label_with_transforms(
+@@ -2027,7 +2074,7 @@
+         anchor_transform: &Transform,
+         glyph_transform: &Transform,
+         source: EntityRef,
+-    ) {
++    ) -> Option<super::text_draw::Placed> {
+         let mut effective_label = self.effective_label(label, style_name);
+         self.font_for(style_name);
+         if self.has_symbol_font(style_name) {
+@@ -2039,7 +2086,7 @@
+             let points = world(anchor_transform, super::text_draw::quick_box(label));
+             let style = self.styles.resolve(self.doc, entity.common(), frame, &self.visual, self.sheet);
+             self.emit_plain(&points, &[], style, source);
+-            return;
++            return None;
+         }
+         let produced = match self.font_for(style_name) {
+             None => None,
+@@ -2052,7 +2099,7 @@
+                 reason: format!("font for style {style_name} was not found"),
+                 source,
+             });
+-            return;
++            return None;
+         };
+         let mut style = resolve_style(self.doc, entity.common(), frame, &self.visual, self.sheet);
+         apply_face_color(&mut style.rgb, self.visual.face_color);
+@@ -2060,18 +2107,49 @@
+         match produced {
+             PreparedLabel::Strokes(font) => {
+                 let strokes = &mut self.scene.strokes;
+-                super::text_draw::place_label(
++                Some(super::text_draw::place_label(
+                     &font,
+                     label,
+                     anchor_transform,
+                     |points| push_solid(strokes, points, &style, &source, DrawPath::Dedicated),
+-                );
++                ))
+             }
+             // A run without text shows nothing; a shape number has no
+             // TrueType glyph either.
+-            PreparedLabel::TrueType(_) if label.text.is_empty() => {}
++            PreparedLabel::TrueType(_) if label.text.is_empty() => None,
+             PreparedLabel::TrueType(font) => {
+                 self.note_memory_font(&font);
++                // Viewer patch: `%%c` and the like, as in the other fonts.
++                let (text, rules) = super::text_draw::control_codes(&label.text);
++                let mut label = label.clone();
++                label.text = text.into_owned().into();
++                let mut stops = Vec::with_capacity(label.text.len() + 1);
++                let mut pen = 0.0;
++                let letters = self.ttf_letters(&font, &label.text).unwrap_or_default();
++                for (advance, _) in &letters {
++                    stops.push(pen);
++                    pen += advance;
++                }
++                stops.push(pen);
++                if label.spans_two_points() && pen > 1e-6 {
++                    let basis = Matrix3::arbitrary_axis(label.normal);
++                    let along = basis.transpose() * (label.alignment - label.insertion);
++                    let span = along.x.hypot(along.y);
++                    if span > 1e-9 {
++                        if label.horizontal == 5 {
++                            label.width_factor = span / (pen as f64 * label.height);
++                        } else {
++                            label.height = span / (pen as f64 * label.width_factor);
++                        }
++                        label.rotation = along.y.atan2(along.x);
++                        label.use_alignment = false;
++                        (label.horizontal, label.vertical) = (0, 0);
++                    }
++                }
++                if label.horizontal == 4 {
++                    label.vertical = 2;
++                }
++                let label = &label;
+                 let anchor = world(
+                     anchor_transform,
+                     vec![if label.use_alignment {
+@@ -2088,11 +2166,45 @@
+                 let axis_y = glyph_transform.apply_rotation(local_y);
+                 let scale_x = axis_x.length().max(1e-9);
+                 let scale_y = axis_y.length().max(1e-9);
+-                self.scene.glyphs.push(super::scene::GlyphRun {
++                let anchor = anchor.first().copied().unwrap_or(label.insertion);
++                let sign = |on: bool| if on { -label.height } else { label.height };
++                let right = axis_x * sign(label.backward);
++                let up = (axis_y + axis_x * label.oblique.tan()) * sign(label.upside_down);
++                // As `ttf_atlas` places the run.
++                let shift_x = match label.horizontal {
++                    1 | 4 => -0.5 * pen as f64 * label.width_factor.abs(),
++                    2 => -(pen as f64) * label.width_factor.abs(),
++                    _ => 0.0,
++                };
++                let shift_y = match label.vertical {
++                    2 | 4 => -0.5,
++                    3 => -1.0,
++                    _ => 0.0,
++                };
++                let placed = super::text_draw::Placed {
+                     text: label.text.to_string(),
+-                    anchor: anchor.first().copied().unwrap_or(label.insertion),
++                    start: anchor + right * shift_x + up * shift_y,
++                    along: right,
++                    up,
++                    stops: stops
++                        .into_iter()
++                        .map(|stop| stop * label.width_factor.abs() as f32)
++                        .collect(),
++                };
++                for (rule, from, to) in rules {
++                    let at = |stop: usize| {
++                        let stop = placed.stops[stop.min(placed.stops.len() - 1)] as f64;
++                        placed.start + right * stop + up * rule.height()
++                    };
++                    let line = vec![at(from), at(to)];
++                    push_solid(&mut self.scene.strokes, line, &style, &source, DrawPath::Dedicated);
++                }
++                let run = super::scene::GlyphRun {
++                    text: label.text.to_string(),
++                    anchor,
+                     rotation: 0.0,
+                     height: label.height * scale_y,
++                    em: label.height * scale_y * self.ttf_em(&font),
+                     width_factor: label.width_factor * scale_x / scale_y,
+                     horizontal: label.horizontal,
+                     vertical: label.vertical,
+@@ -2116,7 +2228,31 @@
+                     opacity: style.opacity,
+                     source,
+                     order: 0,
+-                });
++                };
++                let fallback = self.fallback_font.clone();
++                let Some(fallback) = fallback.filter(|_| letters.iter().any(|letter| letter.1))
++                else {
++                    self.scene.glyphs.push(run);
++                    return Some(placed);
++                };
++                // A run has one font: cut the text where the font changes, and
++                // put every piece where the one before it ends.
++                self.note_memory_font(&fallback);
++                let mut text = label.text.chars();
++                let mut from = 0;
++                for piece in letters.chunk_by(|a, b| a.1 == b.1) {
++                    let font = if piece[0].1 { &fallback } else { &font };
++                    self.scene.glyphs.push(super::scene::GlyphRun {
++                        text: text.by_ref().take(piece.len()).collect(),
++                        anchor: placed.start - up * shift_y + right * placed.stops[from] as f64,
++                        horizontal: 0,
++                        font: font.name.clone(),
++                        font_path: font.path.clone(),
++                        ..run.clone()
++                    });
++                    from += piece.len();
++                }
++                Some(placed)
+             }
+         }
+     }
+@@ -2163,6 +2299,40 @@
+         self.ttf_fonts.get(&key).and_then(|font| font.as_ref())
+     }
+ 
++    /// Viewer patch: size of a font, in text heights. AutoCAD makes the letter A
++    /// as high as the text, which the widths in its files prove.
++    fn ttf_em(&mut self, font: &TtfRef) -> f64 {
++        let top = self.ttf_font(font).filter(|font| font.has_glyph('A')).map(|font| {
++            let bounds = font.metrics('A', 1.0).bounds;
++            f64::from(bounds.ymin + bounds.height)
++        });
++        top.filter(|top| (0.2..2.0).contains(top)).map_or(1.0, |top| 1.0 / top)
++    }
++
++    /// Viewer patch: how far each letter moves the pen, in text heights, and
++    /// whether the fallback font has to draw it. `None` without the font.
++    fn ttf_letters(&mut self, font: &TtfRef, text: &str) -> Option<Vec<(f32, bool)>> {
++        self.ttf_font(font)?;
++        let em = self.ttf_em(font) as f32;
++        let fallback = self.fallback_font.clone();
++        if let Some(fallback) = &fallback {
++            self.ttf_font(fallback);
++        }
++        let loaded = |font: &TtfRef| self.ttf_fonts.get(&font.cache_key())?.as_ref();
++        let (own, other) = (loaded(font)?, fallback.as_ref().and_then(loaded));
++        let missing = &mut self.scene.missing_letters;
++        let letters = text.chars().map(|ch| {
++            if !own.has_glyph(ch) && !ch.is_whitespace() && !ch.is_control() {
++                if let Some(other) = other.filter(|other| other.has_glyph(ch)) {
++                    return (other.metrics(ch, 1.0).advance_width * em, true);
++                }
++                missing.insert(ch);
++            }
++            (own.metrics(ch, 1.0).advance_width * em, false)
++        });
++        Some(letters.collect())
++    }
++
+     /// A TrueType, collection or OpenType file from `font_files`, matched
+     /// case-insensitively on the file name, or on the stem when `requested`
+     /// has no extension (a typeface name such as `Arial`).
+@@ -2475,13 +2645,10 @@
+             }
+             FaceFont::TrueType(font) => {
+                 let font = font.clone();
+-                let Some(font) = self.ttf_font(&font) else {
++                let Some(letters) = self.ttf_letters(&font, &text.value) else {
+                     return fallback;
+                 };
+-                text.value
+-                    .chars()
+-                    .map(|ch| font.metrics(ch, 1.0).advance_width as f64)
+-                    .sum::<f64>()
++                letters.iter().map(|letter| letter.0 as f64).sum::<f64>()
+                     * height
+                     * width_factor
+             }
+@@ -2567,15 +2734,19 @@
+         let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
+         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
+         let whole = self.keeps_pattern(&marks);
+-        self.scene.dash_vertices += emit_chain(
++        let cut = emit_chain(
+             &mut self.scene.strokes,
+             points,
+             &lengths,
+-            style,
++            style.clone(),
+             source.clone(),
+             path,
+             whole.then_some(&mut self.patterns),
+         );
++        self.scene.dash_vertices += cut;
++        if cut > 0 {
++            push_solid(&mut self.scene.wholes, points.to_vec(), &style, &source, path);
++        }
+         self.place_complex(points, &marks, entity, frame, source);
+     }
+ 
+@@ -2774,17 +2945,25 @@
+         );
+         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
+         let whole = self.keeps_pattern(&marks);
+-        self.scene.dash_vertices += emit_curve_chain(
++        let cut = emit_curve_chain(
+             &mut self.scene.strokes,
+             curves,
+             samples,
+             &lengths,
+-            style,
++            style.clone(),
+             source.clone(),
+             DrawPath::Dedicated,
+             self.curve_samples,
+             whole.then_some(&mut self.patterns),
+         );
++        self.scene.dash_vertices += cut;
++        if cut > 0 {
++            let points = curve_polyline(curves, samples);
++            push_solid(&mut self.scene.wholes, points, &style, &source, DrawPath::Dedicated);
++            if let Some(stroke) = self.scene.wholes.last_mut() {
++                stroke.curves = curves.to_vec();
++            }
++        }
+         if marks.iter().any(is_complex_mark) {
+             let along = curve_polyline(curves, samples);
+             self.place_complex(&along, &marks, entity, frame, source);
+@@ -4208,13 +4387,8 @@
+                 FaceFont::TrueType(font) => {
+                     let font = font.clone();
+                     let advances = self
+-                        .ttf_font(&font)
+-                        .map(|font| {
+-                            data.text
+-                                .chars()
+-                                .map(|ch| font.metrics(ch, 1.0).advance_width as f64)
+-                                .collect::<Vec<_>>()
+-                        })
++                        .ttf_letters(&font, &data.text)
++                        .map(|letters| letters.iter().map(|letter| letter.0 as f64).collect())
+                         .unwrap_or_else(|| vec![0.5; data.text.chars().count()]);
+                     (advances, 1.0)
+                 }
+@@ -6120,6 +6294,19 @@
+ }
+ 
+ /// Without `curve_samples`, a clipped piece of a curve keeps only its ends.
++/// Leaves out the texts that lie outside `polygon` from the first letter to
++/// the last.
++fn clip_recent_labels(scene: &mut Scene, from: usize, polygon: &[crate::types::Vector2]) {
++    let labels = scene.labels.split_off(from.min(scene.labels.len()));
++    scene.labels.extend(labels.into_iter().filter(|label| {
++        let width = label.stops.last().copied().unwrap_or(0.0) as f64;
++        [0.05, 0.25, 0.5, 0.75, 0.95].into_iter().any(|part| {
++            let point = label.start + label.along * (width * part) + label.up * 0.5;
++            super::clip::point_inside(point, polygon)
++        })
++    }));
++}
++
+ fn clip_recent_geometry(
+     scene: &mut Scene,
+     patterns: &[Vec<f64>],
+diff -ruN caddyrust/src/render/gpu.rs caddyrust-changed/src/render/gpu.rs
+--- caddyrust/src/render/gpu.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/gpu.rs	2026-12-27 08:30:55
+@@ -22,7 +22,10 @@
+ use super::{CompileOptions, View, DEFAULT_MODEL_LINEWEIGHT_PX_PER_MM};
+ 
+ const INSTANCE_STRIDE: u64 = 96;
+-const FILL_STRIDE: u64 = 48;
++const FILL_STRIDE: u64 = 24;
++/// Bytes per vertex buffer. A device limits how long one may be, a large
++/// drawing does not care. A multiple of a stroke and of a triangle.
++const CHUNK: usize = 288 * 100_000;
+ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+ const GLYPH_STRIDE: u64 = 48;
+ const CAMERA_SIZE: u64 = 256;
+@@ -73,17 +76,55 @@
+ }
+ 
+ /// Stroke pipeline. Faces, glyphs, and images are later passes over the same scene.
++/// Vertex data spread over as many buffers as it takes.
++struct Chunks {
++    label: &'static str,
++    stride: u64,
++    buffers: Vec<(wgpu::Buffer, u64, u32)>,
++    used: usize,
++}
++
++impl Chunks {
++    fn new(label: &'static str, stride: u64) -> Self {
++        Self { label, stride, buffers: Vec::new(), used: 0 }
++    }
++
++    /// Uploads whole chunks and leaves the rest in `bytes`, unless it is the `last` call.
++    fn feed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &mut Vec<u8>, last: bool) {
++        let mut done = 0;
++        while bytes.len() - done >= CHUNK || last && done < bytes.len() {
++            let part = &bytes[done..bytes.len().min(done + CHUNK)];
++            let size = part.len() as u64;
++            if self.buffers.get(self.used).is_none_or(|buffer| buffer.1 < size) {
++                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++                    label: Some(self.label),
++                    size,
++                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++                    mapped_at_creation: false,
++                });
++                self.buffers.truncate(self.used);
++                self.buffers.push((buffer, size, 0));
++            }
++            let slot = &mut self.buffers[self.used];
++            queue.write_buffer(&slot.0, 0, part);
++            slot.2 = (size / self.stride) as u32;
++            self.used += 1;
++            done += part.len();
++        }
++        bytes.drain(..done);
++        if last {
++            self.buffers.truncate(self.used);
++        }
++    }
++}
++
+ pub struct Renderer {
+     pipeline: wgpu::RenderPipeline,
+     fill_pipeline: wgpu::RenderPipeline,
+     camera_bind: wgpu::BindGroup,
+     camera_buf: wgpu::Buffer,
+-    instances: wgpu::Buffer,
+-    instance_capacity: u64,
+-    instance_count: u32,
+-    fills: wgpu::Buffer,
+-    fill_capacity: u64,
+-    fill_count: u32,
++    instances: Chunks,
++    fills: Chunks,
+     /// `None` when the device (for example a WebGL2 fallback) cannot sample a
+     /// storage buffer from a fragment shader. Fills then keep their mesh.
+     surface_pipeline: Option<wgpu::RenderPipeline>,
+@@ -103,7 +144,7 @@
+     atlas_view: wgpu::TextureView,
+     atlas_bind: wgpu::BindGroup,
+     atlas_sampler: wgpu::Sampler,
+-    ttf_fonts: std::collections::HashMap<std::path::PathBuf, fontdue::Font>,
++    ttf_fonts: std::collections::HashMap<std::path::PathBuf, std::sync::Arc<fontdue::Font>>,
+     msaa: Option<wgpu::Texture>,
+     msaa_view: Option<wgpu::TextureView>,
+     format: wgpu::TextureFormat,
+@@ -113,6 +154,8 @@
+     width: u32,
+     height: u32,
+     px_per_mm: f32,
++    /// Viewer patch: the thinnest line, in pixels. Screens with three pixels per point need more than one.
++    pub min_px: f32,
+     z_scale: f32,
+     z_bias: f32,
+     depth_bounds: Option<(Vector3, Vector3)>,
+@@ -310,18 +353,6 @@
+             multiview_mask: None,
+             cache: None,
+         });
+-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+-            label: Some("caddyrust-strokes"),
+-            size: INSTANCE_STRIDE,
+-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+-            mapped_at_creation: false,
+-        });
+-        let fills = device.create_buffer(&wgpu::BufferDescriptor {
+-            label: Some("caddyrust-fills"),
+-            size: FILL_STRIDE,
+-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+-            mapped_at_creation: false,
+-        });
+         let glyph_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+             label: Some("caddyrust-atlas"),
+             entries: &[
+@@ -434,12 +465,8 @@
+             fill_pipeline,
+             camera_bind,
+             camera_buf,
+-            instances,
+-            instance_capacity: INSTANCE_STRIDE,
+-            instance_count: 0,
+-            fills,
+-            fill_capacity: FILL_STRIDE,
+-            fill_count: 0,
++            instances: Chunks::new("caddyrust-strokes", INSTANCE_STRIDE),
++            fills: Chunks::new("caddyrust-fills", FILL_STRIDE),
+             surface_pipeline,
+             surface_bind,
+             surface_layout,
+@@ -467,6 +494,7 @@
+             width: 0,
+             height: 0,
+             px_per_mm: DEFAULT_MODEL_LINEWEIGHT_PX_PER_MM as f32,
++            min_px: 1.0,
+             z_scale: 0.0,
+             z_bias: 0.5,
+             depth_bounds: None,
+@@ -476,6 +504,100 @@
+         }
+     }
+ 
++    /// Viewer patch: an empty renderer with the same pipelines, which take the longest to build.
++    pub fn another(&self, device: &wgpu::Device) -> Self {
++        let camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("caddyrust-camera"),
++            size: CAMERA_SIZE,
++            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        });
++        let camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("caddyrust-camera"),
++            layout: &self.pipeline.get_bind_group_layout(0),
++            entries: &[wgpu::BindGroupEntry {
++                binding: 0,
++                resource: camera_buf.as_entire_binding(),
++            }],
++        });
++        let surfaces = self.surface_layout.as_ref().map(|layout| {
++            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some("caddyrust-surfaces"),
++                size: SURFACE_STRIDE,
++                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
++                mapped_at_creation: false,
++            });
++            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("caddyrust-surfaces"),
++                layout,
++                entries: &[wgpu::BindGroupEntry {
++                    binding: 0,
++                    resource: buffer.as_entire_binding(),
++                }],
++            });
++            (buffer, bind)
++        });
++        let (surfaces, surface_bind) = surfaces.unzip();
++        let glyphs = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("caddyrust-glyphs"),
++            size: GLYPH_STRIDE * 6,
++            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        });
++        let (atlas, atlas_view, atlas_bind) =
++            atlas_resources(device, &self.glyph_layout, &self.atlas_sampler, 1, &[255]);
++        let depth = depth_texture(device, 1, 1, self.samples);
++        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
++        Self {
++            pipeline: self.pipeline.clone(),
++            fill_pipeline: self.fill_pipeline.clone(),
++            camera_bind,
++            camera_buf,
++            instances: Chunks::new("caddyrust-strokes", INSTANCE_STRIDE),
++            fills: Chunks::new("caddyrust-fills", FILL_STRIDE),
++            surface_pipeline: self.surface_pipeline.clone(),
++            surface_bind,
++            surface_layout: self.surface_layout.clone(),
++            surfaces,
++            surface_capacity: SURFACE_STRIDE,
++            surface_count: 0,
++            glyph_pipeline: self.glyph_pipeline.clone(),
++            glyph_layout: self.glyph_layout.clone(),
++            glyphs,
++            glyph_capacity: GLYPH_STRIDE * 6,
++            glyph_count: 0,
++            picture_pipeline: self.picture_pipeline.clone(),
++            pictures: Vec::new(),
++            atlas,
++            atlas_view,
++            atlas_bind,
++            atlas_sampler: self.atlas_sampler.clone(),
++            ttf_fonts: std::collections::HashMap::new(),
++            msaa: None,
++            msaa_view: None,
++            format: self.format,
++            samples: self.samples,
++            background: self.background,
++            background_rgba: self.background_rgba,
++            width: 0,
++            height: 0,
++            px_per_mm: DEFAULT_MODEL_LINEWEIGHT_PX_PER_MM as f32,
++            min_px: 1.0,
++            z_scale: 0.0,
++            z_bias: 0.5,
++            depth_bounds: None,
++            depth,
++            depth_view,
++            selection: HashSet::new(),
++        }
++    }
++
++    /// Viewer patch: change the background. Colors that contrast with it follow on the next [`Renderer::prepare`].
++    pub fn set_background(&mut self, rgba: [f32; 4]) {
++        self.background = to_color(clear_color(self.format, rgba));
++        self.background_rgba = rgba;
++    }
++
+     /// Replace the selection set. The new colors take effect on the next
+     /// [`Renderer::prepare`], so a caller changing selection re-uploads the
+     /// scene once and then keeps panning without further work.
+@@ -555,14 +677,15 @@
+                 }
+             })
+             .sum();
+-        let mut bytes = Vec::with_capacity(primitives * INSTANCE_STRIDE as usize);
++        let mut bytes = Vec::with_capacity((primitives * INSTANCE_STRIDE as usize).min(CHUNK + CHUNK / 4));
++        self.instances.used = 0;
+         for stroke in &scene.strokes {
+             let rgb = if self.is_selected(&stroke.source) {
+                 HIGHLIGHT_RGB
+             } else if stroke.style.aci7 {
+                 contrast(self.background_rgba)
+             } else {
+-                stroke.style.rgb
++                readable(stroke.style.rgb, self.background_rgba)
+             };
+             let color = [
+                 rgb[0] as f32 / 255.0,
+@@ -585,6 +708,12 @@
+                     if !stroke.dot && (pair[1] - pair[0]).length_squared() <= 1e-18 {
+                         continue;
+                     }
++                    if pair[0].length().max(pair[1].length()) > FAR_AWAY {
++                        for part in near_parts(pair[0], pair[1]).windows(2) {
++                            push_segment(&mut bytes, part[0], part[1], color, half_width, mode);
++                        }
++                        continue;
++                    }
+                     push_segment(&mut bytes, pair[0], pair[1], color, half_width, mode);
+                 }
+             } else {
+@@ -592,28 +721,19 @@
+                     push_curve(&mut bytes, curve, color, half_width, mode);
+                 }
+             }
++            if bytes.len() >= CHUNK {
++                self.instances.feed(device, queue, &mut bytes, false);
++            }
+         }
+-        let size = (bytes.len() as u64).max(INSTANCE_STRIDE);
+-        if size > self.instance_capacity {
+-            self.instances = device.create_buffer(&wgpu::BufferDescriptor {
+-                label: Some("caddyrust-strokes"),
+-                size,
+-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+-                mapped_at_creation: false,
+-            });
+-            self.instance_capacity = size;
+-        }
+-        if !bytes.is_empty() {
+-            queue.write_buffer(&self.instances, 0, &bytes);
+-        }
+-        self.instance_count = (bytes.len() as u64 / INSTANCE_STRIDE) as u32;
++        self.instances.feed(device, queue, &mut bytes, true);
+         self.prepare_surfaces(device, queue, scene);
+         self.prepare_fills(device, queue, scene);
+         self.prepare_glyphs(device, queue, scene, _view, _viewport_px);
+         self.prepare_pictures(device, queue, scene);
+     }
+ 
+-    fn prepare_glyphs(
++    /// Viewer patch: public, so that text is rasterised again after a zoom.
++    pub fn prepare_glyphs(
+         &mut self,
+         device: &wgpu::Device,
+         queue: &wgpu::Queue,
+@@ -640,7 +760,7 @@
+                 };
+                 let font =
+                     fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()?;
+-                self.ttf_fonts.insert(path.to_path_buf(), font);
++                self.ttf_fonts.insert(path.to_path_buf(), std::sync::Arc::new(font));
+             }
+             self.ttf_fonts.get(path).cloned()
+         });
+@@ -723,7 +843,7 @@
+                 } else if quad.aci7 {
+                     contrast(self.background_rgba)
+                 } else {
+-                    quad.rgb
++                    readable(quad.rgb, self.background_rgba)
+                 };
+                 push_f32(&mut bytes, rgb[0] as f32 / 255.0);
+                 push_f32(&mut bytes, rgb[1] as f32 / 255.0);
+@@ -878,6 +998,7 @@
+                 super::visual_style::LightingModel::Constant => 1.0,
+                 super::visual_style::LightingModel::Phong => 2.0,
+                 super::visual_style::LightingModel::Gooch => 3.0,
++                    super::visual_style::LightingModel::Headlight => 4.0,
+             };
+             let (kind, flip, center, radius, axis, major, east, minor, north) = match surface {
+                 super::scene::CurvedSurface::Sphere {
+@@ -955,7 +1076,8 @@
+ 
+     fn prepare_fills(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
+         let vertices: usize = scene.fills.iter().map(|fill| fill.triangles.len()).sum();
+-        let mut bytes = Vec::with_capacity(vertices * FILL_STRIDE as usize);
++        let mut bytes = Vec::with_capacity((vertices * FILL_STRIDE as usize).min(CHUNK + CHUNK / 4));
++        self.fills.used = 0;
+         for fill in &scene.fills {
+             if fill.analytic.is_some() && self.surface_pipeline.is_some() {
+                 // The analytic surface pass covers this face.
+@@ -978,50 +1100,31 @@
+                 } else {
+                     fill.style.rgb
+                 };
+-                let color = [
+-                    rgb[0] as f32 / 255.0,
+-                    rgb[1] as f32 / 255.0,
+-                    rgb[2] as f32 / 255.0,
+-                    if fill.background {
+-                        1.0
+-                    } else {
+-                        fill.style.opacity
+-                    },
+-                ];
++                let alpha = if fill.background { 1.0 } else { fill.style.opacity };
+                 let normal = fill.normals.get(index).copied().unwrap_or(Vector3::ZERO);
+-                push_f32(&mut bytes, point.x as f32);
+-                push_f32(&mut bytes, point.y as f32);
+-                push_f32(&mut bytes, point.z as f32);
+-                push_f32(&mut bytes, 1.0);
+-                for channel in color {
+-                    push_f32(&mut bytes, channel);
+-                }
+-                push_f32(&mut bytes, normal.x as f32);
+-                push_f32(&mut bytes, normal.y as f32);
+-                push_f32(&mut bytes, normal.z as f32);
++                let length = normal.length();
++                let normal = if length > 1e-9 { normal * (1.0 / length) } else { Vector3::ZERO };
+                 let lighting = match fill.lighting {
+                     super::visual_style::LightingModel::None => 0.0,
+                     super::visual_style::LightingModel::Constant => 1.0,
+                     super::visual_style::LightingModel::Phong => 2.0,
+                     super::visual_style::LightingModel::Gooch => 3.0,
++                    super::visual_style::LightingModel::Headlight => 4.0,
+                 };
+-                push_f32(&mut bytes, lighting);
++                push_f32(&mut bytes, point.x as f32);
++                push_f32(&mut bytes, point.y as f32);
++                push_f32(&mut bytes, point.z as f32);
++                bytes.extend([rgb[0], rgb[1], rgb[2], (alpha * 255.0).round() as u8]);
++                // The shader multiplies the last value by four.
++                for value in [normal.x, normal.y, normal.z, lighting / 4.0] {
++                    bytes.extend(((value * 32767.0).round() as i16).to_le_bytes());
++                }
+             }
++            if bytes.len() >= CHUNK {
++                self.fills.feed(device, queue, &mut bytes, false);
++            }
+         }
+-        let size = (bytes.len() as u64).max(FILL_STRIDE);
+-        if size > self.fill_capacity {
+-            self.fills = device.create_buffer(&wgpu::BufferDescriptor {
+-                label: Some("caddyrust-fills"),
+-                size,
+-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+-                mapped_at_creation: false,
+-            });
+-            self.fill_capacity = size;
+-        }
+-        if !bytes.is_empty() {
+-            queue.write_buffer(&self.fills, 0, &bytes);
+-        }
+-        self.fill_count = (bytes.len() as u64 / FILL_STRIDE) as u32;
++        self.fills.feed(device, queue, &mut bytes, true);
+     }
+ 
+     pub fn render(
+@@ -1042,6 +1145,7 @@
+                 width,
+                 height,
+                 self.px_per_mm,
++                self.min_px,
+                 self.z_scale,
+                 self.z_bias,
+                 self.depth_bounds,
+@@ -1084,10 +1188,12 @@
+                 pass.draw(0..picture.count, 0..1);
+             }
+         }
+-        if self.fill_count > 0 {
++        if self.fills.used > 0 {
+             pass.set_pipeline(&self.fill_pipeline);
+-            pass.set_vertex_buffer(0, self.fills.slice(..));
+-            pass.draw(0..self.fill_count, 0..1);
++            for (buffer, _, count) in &self.fills.buffers {
++                pass.set_vertex_buffer(0, buffer.slice(..));
++                pass.draw(0..*count, 0..1);
++            }
+         }
+         // Analytic surfaces after planar fills so transparent solids blend in
+         // front of them; the depth buffer still sorts everything correctly.
+@@ -1101,9 +1207,9 @@
+             }
+         }
+         pass.set_pipeline(&self.pipeline);
+-        if self.instance_count > 0 {
+-            pass.set_vertex_buffer(0, self.instances.slice(..));
+-            pass.draw(0..6, 0..self.instance_count);
++        for (buffer, _, count) in &self.instances.buffers {
++            pass.set_vertex_buffer(0, buffer.slice(..));
++            pass.draw(0..6, 0..*count);
+         }
+         if self.glyph_count > 0 {
+             pass.set_pipeline(&self.glyph_pipeline);
+@@ -1363,18 +1469,18 @@
+         step_mode: wgpu::VertexStepMode::Vertex,
+         attributes: &[
+             wgpu::VertexAttribute {
+-                format: wgpu::VertexFormat::Float32x4,
++                format: wgpu::VertexFormat::Float32x3,
+                 offset: 0,
+                 shader_location: 0,
+             },
+             wgpu::VertexAttribute {
+-                format: wgpu::VertexFormat::Float32x4,
+-                offset: 16,
++                format: wgpu::VertexFormat::Unorm8x4,
++                offset: 12,
+                 shader_location: 1,
+             },
+             wgpu::VertexAttribute {
+-                format: wgpu::VertexFormat::Float32x4,
+-                offset: 32,
++                format: wgpu::VertexFormat::Snorm16x4,
++                offset: 16,
+                 shader_location: 2,
+             },
+         ],
+@@ -1420,6 +1526,27 @@
+     }
+ }
+ 
++/// Viewer patch: beyond this the ends of a line are not rounded to single precision as they are.
++const FAR_AWAY: f64 = 1.0e7;
++
++/// Viewer patch: the ends of an endless line lie a billion units away, and rounding
++/// them turns the line. Pieces that shrink toward the origin keep it in place there.
++fn near_parts(start: Vector3, end: Vector3) -> Vec<Vector3> {
++    let length = (end - start).length();
++    let along = (end - start) * (1.0 / length);
++    let near = -start.dot(&along);
++    let mut at: Vec<f64> = vec![0.0, length];
++    let mut step = 1.0;
++    while step < length + near.abs() {
++        at.extend([near - step, near + step]);
++        step *= 8.0;
++    }
++    at.retain(|t| (0.0..=length).contains(t));
++    at.sort_by(f64::total_cmp);
++    at.dedup();
++    at.into_iter().map(|t| start + along * t).collect()
++}
++
+ fn push_segment(
+     bytes: &mut Vec<u8>,
+     start: Vector3,
+@@ -1568,6 +1695,7 @@
+     width: u32,
+     height: u32,
+     px_per_mm: f32,
++    min_px: f32,
+     z_scale: f32,
+     z_bias: f32,
+     bounds: Option<(Vector3, Vector3)>,
+@@ -1580,7 +1708,7 @@
+     values[32] = width as f32;
+     values[33] = height as f32;
+     values[34] = px_per_mm;
+-    values[35] = 0.0;
++    values[35] = min_px;
+     values[36] = z_scale;
+     values[37] = z_bias;
+     let mut bytes = [0u8; CAMERA_SIZE as usize];
+@@ -1827,6 +1955,30 @@
+         [0, 0, 0]
+     } else {
+         [255, 255, 255]
++    }
++}
++
++/// Viewer patch: yellow, cyan and other bright colors, picked for lines on black, vanish on white. They
++/// become darker shades there, with a contrast of 2.5 at least. Grays are pale on purpose and stay.
++pub fn readable(rgb: [u8; 3], background: [f32; 4]) -> [u8; 3] {
++    const BRIGHTEST: f32 = 1.05 / 2.5 - 0.05;
++    let (high, low) = (rgb[0].max(rgb[1]).max(rgb[2]), rgb[0].min(rgb[1]).min(rgb[2]));
++    if background[0].min(background[1]).min(background[2]) < 0.9 || high < 160 || high - low < high / 3 {
++        return rgb;
++    }
++    let linear = rgb.map(|c| srgb_to_linear(c as f32 / 255.0));
++    let luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
++    if luminance <= BRIGHTEST {
++        return rgb;
++    }
++    linear.map(|c| (linear_to_srgb(c * BRIGHTEST / luminance) * 255.0).round() as u8)
++}
++
++fn linear_to_srgb(channel: f32) -> f32 {
++    if channel <= 0.0031308 {
++        channel * 12.92
++    } else {
++        1.055 * channel.powf(1.0 / 2.4) - 0.055
+     }
+ }
+ 
+diff -ruN caddyrust/src/render/mod.rs caddyrust-changed/src/render/mod.rs
+--- caddyrust/src/render/mod.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/mod.rs	2026-12-27 08:30:55
+@@ -58,12 +58,22 @@
+ pub(crate) use compile::kind_of as entity_kind;
+ #[cfg(feature = "gpu")]
+ pub use gpu::{
+-    render_rgba, render_rgba_with, RenderError, Renderer, RendererConfig, RgbaImage, HIGHLIGHT_RGB,
++    readable, render_rgba, render_rgba_with, RenderError, Renderer, RendererConfig, RgbaImage, HIGHLIGHT_RGB,
+ };
++/// Intersect drawing curves with a convex viewport for vector export.
++pub fn viewport_curves(items: &[Curve], polygon: &[crate::types::Vector2]) -> Vec<Curve> {
++    curves::clip_curves(items, polygon)
++}
++
++/// Intersect a filled contour with a convex viewport.
++pub fn viewport_polygon(points: &[Vector3], polygon: &[crate::types::Vector2]) -> Vec<Vector3> {
++    clip::clip_polygon(points, polygon)
++}
++
+ pub use dash::{pattern_runs, Run};
+ pub use scene::{
+-    Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
+-    StrokePattern, Style,
++    Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Label, Picture, Scene, SkippedEntity, Stroke,
++    StrokePattern, Style, Window,
+ };
+ pub use stroke_font::{caddyrust_shp, caddyrust_shx, stroke_font_has};
+ pub use visual_style::{
+@@ -138,6 +148,10 @@
+     /// against a text style's font filename, which lets browser callers use
+     /// uploaded SHX/SHP data without a filesystem.
+     pub font_files: Vec<(String, Vec<u8>)>,
++    /// Viewer patch: the TrueType file of `font_files` with the letters that a
++    /// TrueType font of the drawing lacks. What it lacks too is listed in
++    /// [`Scene::missing_letters`].
++    pub fallback_font: Option<String>,
+     pub resource_dirs: Vec<std::path::PathBuf>,
+     pub model_lineweight_px_per_mm: f64,
+     pub visual_style: VisualStyleRequest,
+@@ -219,6 +233,7 @@
+         Self {
+             font_dirs: Vec::new(),
+             font_files: Vec::new(),
++            fallback_font: None,
+             resource_dirs: Vec::new(),
+             model_lineweight_px_per_mm: DEFAULT_MODEL_LINEWEIGHT_PX_PER_MM,
+             visual_style: VisualStyleRequest::ActiveViewport,
+diff -ruN caddyrust/src/render/scene.rs caddyrust-changed/src/render/scene.rs
+--- caddyrust/src/render/scene.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/scene.rs	2026-12-27 08:30:55
+@@ -233,6 +233,9 @@
+     pub anchor: Vector3,
+     pub rotation: f64,
+     pub height: f64,
++    /// Viewer patch: size of the font in world units. `height` is that of its
++    /// letter A, as in AutoCAD.
++    pub em: f64,
+     pub width_factor: f64,
+     pub horizontal: u8,
+     pub vertical: u8,
+@@ -309,6 +312,10 @@
+     /// except for shape files: complex linetypes leave those shapes out and keep
+     /// their dashes, or draw continuous when only dots and gaps would be left.
+     pub missing_fonts: Vec<String>,
++    /// Viewer patch: letters of texts in TrueType fonts that neither the font
++    /// nor [`CompileOptions::fallback_font`](super::CompileOptions::fallback_font)
++    /// has. They are drawn as that font draws unknown letters.
++    pub missing_letters: std::collections::BTreeSet<char>,
+     pub visual_style: ResolvedVisualStyle,
+     /// Provisional model-space pixels per millimetre of lineweight.
+     /// Replaced when the AutoCAD lineweight chart is calibrated.
+@@ -326,6 +333,46 @@
+     /// scale, and the viewport. Positive is a dash, negative a gap, zero a dot.
+     /// Empty with [`LinetypeMode::Cut`](super::LinetypeMode::Cut).
+     pub patterns: Vec<Vec<f64>>,
++    /// Curves that were cut into dashes, whole, for measuring: the last dash
++    /// does not reach the end of the line. A viewport clips the dashes only.
++    pub wholes: Vec<Stroke>,
++    /// The viewports of the sheet that show the model, in drawing order.
++    pub windows: Vec<Window>,
++    /// The texts as they were drawn, for searching.
++    pub labels: Vec<Label>,
++}
++
++/// A text as it was drawn. A paragraph text has one for every line, and one
++/// more wherever the look of the letters changes. The texts of linetypes have
++/// none.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Label {
++    /// Without control codes.
++    pub text: String,
++    /// Where the pen starts, on the baseline.
++    pub start: Vector3,
++    /// One text height along the baseline, and one from it to the top.
++    pub along: Vector3,
++    pub up: Vector3,
++    /// How far the pen has moved before each character and after the last one,
++    /// in text heights.
++    pub stops: Vec<f32>,
++    pub source: EntityRef,
++    /// See [`Stroke::order`].
++    pub order: u32,
++}
++
++/// A viewport of the sheet and the primitives seen through it.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Window {
++    pub handle: Handle,
++    /// Paper units per model unit.
++    pub scale: f64,
++    /// Ranks ([`Stroke::order`]) of what the viewport shows, both included.
++    pub orders: (u32, u32),
++    /// Box of the clip boundary on the sheet.
++    pub low: Vector2,
++    pub high: Vector2,
+ }
+ 
+ impl Scene {
+diff -ruN caddyrust/src/render/shader.wgsl caddyrust-changed/src/render/shader.wgsl
+--- caddyrust/src/render/shader.wgsl	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/shader.wgsl	2026-12-27 08:30:55
+@@ -3,7 +3,7 @@
+     inv_view_proj: mat4x4<f32>,
+     viewport: vec2<f32>,
+     px_per_mm: f32,
+-    _pad: f32,
++    min_px: f32,
+     z_scale: f32,
+     z_bias: f32,
+ }
+@@ -66,13 +66,13 @@
+ 
+ fn stroke_width_px(params: vec4<f32>) -> f32 {
+     if params.y < 0.5 {
+-        return max(params.x * 2.0 * camera.px_per_mm, 1.0);
++        return max(params.x * 2.0 * camera.px_per_mm, max(camera.min_px, 1.0));
+     }
+     if params.y > 1.5 {
+         // params.x is the half-width in drawing units.
+-        return max(params.x * 2.0 * px_per_world(), 1.0);
++        return max(params.x * 2.0 * px_per_world(), max(camera.min_px, 1.0));
+     }
+-    return 1.0;
++    return max(camera.min_px, 1.0);
+ }
+ 
+ fn in_sweep(t: f32, start: f32, sweep: f32) -> bool {
+@@ -171,6 +171,35 @@
+         best_t = end_t;
+         best_d = end_d;
+     }
++    // Seen from the edge an ellipse is a line, and Newton finds nothing on it. Viewer patch.
++    let turn = 0.5 * atan2(2.0 * dot(u.xy, v.xy), dot(u.xy, u.xy) - dot(v.xy, v.xy));
++    let major = u.xy * cos(turn) + v.xy * sin(turn);
++    let minor = v.xy * cos(turn) - u.xy * sin(turn);
++    if ndc_px(minor) < 2.0 {
++        let along = acos(clamp(dot(p - center.xy, major) / max(dot(major, major), 1e-20), -1.0, 1.0));
++        let places = array<f32, 4>(turn + along, turn - along, turn, turn + 3.14159265);
++        for (var i = 0; i < 4; i++) {
++            for (var k = 0; k < 2; k++) {
++                var t = places[i];
++                if k == 1 {
++                    if ndc_px(minor) < 0.3 {
++                        break;
++                    }
++                    t = newton_elliptic(center, u, v, t, p);
++                }
++                if in_sweep(t, start, sweep) || in_sweep(t + TAU, start, sweep) || in_sweep(t - TAU, start, sweep) {
++                    let pos = elliptic_at(center, u, v, t);
++                    let d = distance(pos.xy, p);
++                    if d < best_d {
++                        best = pos;
++                        best_t = t;
++                        best_d = d;
++                    }
++                }
++            }
++        }
++        return vec4<f32>(best, best_t);
++    }
+     let det = u.x * v.y - u.y * v.x;
+     var seed = start + sweep * 0.5;
+     if abs(det) > 1e-6 {
+@@ -258,8 +287,28 @@
+     if params.z < 0.5 {
+         let start_clip = camera.view_proj * vec4<f32>(a.xyz, 1.0);
+         let end_clip = camera.view_proj * vec4<f32>(b.xyz, 1.0);
+-        let start_ndc = start_clip.xy / max(start_clip.w, 1e-6);
+-        let end_ndc = end_clip.xy / max(end_clip.w, 1e-6);
++        var start_ndc = start_clip.xy / max(start_clip.w, 1e-6);
++        var end_ndc = end_clip.xy / max(end_clip.w, 1e-6);
++        // Only the part near the screen: the ends of an endless line are so far away
++        // that a stripe one pixel wide gets lost between them. Viewer patch.
++        let whole = end_ndc - start_ndc;
++        var part = vec2<f32>(0.0, 1.0);
++        if max(max(abs(start_ndc.x), abs(start_ndc.y)), max(abs(end_ndc.x), abs(end_ndc.y))) > 4.0 {
++            for (var axis = 0; axis < 2; axis++) {
++                if abs(whole[axis]) > 1e-9 {
++                    let one = (-2.0 - start_ndc[axis]) / whole[axis];
++                    let two = (2.0 - start_ndc[axis]) / whole[axis];
++                    part = vec2<f32>(max(part.x, min(one, two)), min(part.y, max(one, two)));
++                }
++            }
++            if part.x < part.y {
++                let from_ndc = start_ndc;
++                start_ndc = from_ndc + whole * part.x;
++                end_ndc = from_ndc + whole * part.y;
++            } else {
++                part = vec2<f32>(0.0, 1.0);
++            }
++        }
+         let dir = end_ndc - start_ndc;
+         let len = length(dir);
+         var normal = vec2<f32>(0.0, 1.0);
+@@ -283,7 +332,7 @@
+         let z0 = depth_of(a.xyz);
+         let z1 = depth_of(b.xyz);
+         // A small pull toward the camera keeps an edge from flickering on its face.
+-        let depth = mix(z0, z1, corner.x);
++        let depth = mix(z0, z1, mix(part.x, part.y, corner.x));
+         return StrokeOut(vec4<f32>(pos, depth, 1.0), color, vec2<f32>(0.0), a, b, c, d, params);
+     }
+ 
+@@ -378,7 +427,7 @@
+ @vertex
+ fn vs_fill(in: FillIn) -> FillOut {
+     let clip = camera.view_proj * vec4<f32>(in.pos.xyz, 1.0);
+-    return FillOut(clip, in.color, in.normal.xyz, in.normal.w);
++    return FillOut(clip, in.color, in.normal.xyz, in.normal.w * 4.0);
+ }
+ 
+ @fragment
+@@ -392,6 +441,22 @@
+     }
+     if in.lighting < 1.5 {
+         return vec4<f32>(in.color.rgb * 0.72, in.color.a);
++    }
++
++    if in.lighting > 3.5 {
++        // Rows of an orthographic matrix are the axes of the camera.
++        let m = camera.view_proj;
++        let right = normalize(vec3<f32>(m[0].x, m[1].x, m[2].x));
++        let up = normalize(vec3<f32>(m[0].y, m[1].y, m[2].y));
++        let toward = cross(right, up);
++        // Meshes are often wound the wrong way: whatever is seen faces the camera.
++        var seen = normalize(in.normal);
++        if dot(seen, toward) < 0.0 {
++            seen = -seen;
++        }
++        // Half of the light reaches around the edges, so that no side sinks into a dark background.
++        let key = dot(seen, normalize(toward * 0.9 + up * 0.38 - right * 0.28)) * 0.5 + 0.5;
++        return vec4<f32>(in.color.rgb * (0.10 + 0.86 * key), in.color.a);
+     }
+ 
+     // Triangle winding is normalized against the ACIS surface normal before
+diff -ruN caddyrust/src/render/stroke_font.rs caddyrust-changed/src/render/stroke_font.rs
+--- caddyrust/src/render/stroke_font.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/stroke_font.rs	2026-12-27 08:30:55
+@@ -501,8 +501,10 @@
+     pen = Pen::new();
+     pen.mv(10.0, 0.0);
+     pen.ln(10.0, 72.0);
+-    pen.mv(10.0, 52.0);
+-    pen.bez(34.0, 52.0, 46.0, 34.0, 46.0, 0.0);
++    pen.mv(10.0, 34.0);
++    pen.bez(10.0, 46.0, 16.0, 54.0, 27.0, 54.0);
++    pen.bez(38.0, 54.0, 44.0, 46.0, 44.0, 34.0);
++    pen.ln(44.0, 0.0);
+     let lower_h = glyph('h', 56, pen);
+ 
+     pen = Pen::new();
+@@ -534,16 +536,23 @@
+     pen = Pen::new();
+     pen.mv(8.0, 0.0);
+     pen.ln(8.0, 52.0);
+-    pen.bez(24.0, 52.0, 32.0, 32.0, 32.0, 0.0);
+-    pen.mv(32.0, 0.0);
+-    pen.ln(32.0, 52.0);
+-    pen.bez(48.0, 52.0, 58.0, 32.0, 58.0, 0.0);
++    pen.mv(8.0, 38.0);
++    pen.bez(8.0, 48.0, 13.0, 54.0, 20.5, 54.0);
++    pen.bez(28.0, 54.0, 33.0, 48.0, 33.0, 38.0);
++    pen.ln(33.0, 0.0);
++    pen.mv(33.0, 38.0);
++    pen.bez(33.0, 48.0, 38.0, 54.0, 45.5, 54.0);
++    pen.bez(53.0, 54.0, 58.0, 48.0, 58.0, 38.0);
++    pen.ln(58.0, 0.0);
+     let lower_m = glyph('m', 68, pen);
+ 
+     pen = Pen::new();
+     pen.mv(10.0, 0.0);
+     pen.ln(10.0, 52.0);
+-    pen.bez(34.0, 52.0, 46.0, 34.0, 46.0, 0.0);
++    pen.mv(10.0, 34.0);
++    pen.bez(10.0, 46.0, 16.0, 54.0, 27.0, 54.0);
++    pen.bez(38.0, 54.0, 44.0, 46.0, 44.0, 34.0);
++    pen.ln(44.0, 0.0);
+     let lower_n = glyph('n', 56, pen);
+ 
+     pen = Pen::new();
+@@ -575,20 +584,19 @@
+ 
+     pen = Pen::new();
+     pen.curve(&[
+-        (16.0, 36.0),
+-        (10.0, 44.0),
+-        (14.0, 52.0),
+-        (28.0, 56.0),
+-        (40.0, 50.0),
+-        (42.0, 40.0),
+-        (34.0, 32.0),
+-        (20.0, 26.0),
+-        (10.0, 18.0),
+-        (8.0, 8.0),
+-        (16.0, 0.0),
+-        (30.0, -2.0),
+-        (42.0, 6.0),
+-        (40.0, 16.0),
++        (41.0, 45.0),
++        (35.0, 53.0),
++        (24.0, 56.0),
++        (13.0, 52.0),
++        (10.0, 43.0),
++        (16.0, 34.0),
++        (27.0, 29.0),
++        (38.0, 23.0),
++        (42.0, 13.0),
++        (36.0, 2.0),
++        (24.0, -2.0),
++        (12.0, 1.0),
++        (7.0, 10.0),
+     ]);
+     let lower_s = glyph('s', 50, pen);
+ 
+@@ -962,13 +970,15 @@
+     out.push(glyph('+', 44, pen));
+ 
+     pen = Pen::new();
+-    pen.mv(14.0, 22.0);
+-    pen.ln(30.0, 50.0);
++    pen.mv(34.0, 56.0);
++    pen.ln(10.0, 36.0);
++    pen.ln(34.0, 16.0);
+     out.push(glyph('<', 44, pen));
+ 
+     pen = Pen::new();
+-    pen.mv(14.0, 50.0);
+-    pen.ln(30.0, 22.0);
++    pen.mv(10.0, 56.0);
++    pen.ln(34.0, 36.0);
++    pen.ln(10.0, 16.0);
+     out.push(glyph('>', 44, pen));
+ 
+     pen = Pen::new();
+@@ -1813,12 +1823,12 @@
+ }
+ 
+ fn fraction(top: &Glyph, bottom: &Glyph, ch: char) -> Glyph {
+-    let mut upper = scale_glyph(top, ch, 0.40, 0.40, 28.0, 40.0, 52);
+-    let lower = scale_glyph(bottom, ch, 0.40, 0.40, 0.0, 0.0, 52);
++    let mut upper = scale_glyph(top, ch, 0.40, 0.40, 0.0, 42.0, 52);
++    let lower = scale_glyph(bottom, ch, 0.40, 0.40, 29.0, 0.0, 52);
+     upper.strokes.extend(lower.strokes);
+     let mut pen = Pen::new();
+-    pen.mv(16.0, 4.0);
+-    pen.ln(30.0, 68.0);
++    pen.mv(14.0, 0.0);
++    pen.ln(36.0, 72.0);
+     upper.strokes.extend(pen.finish());
+     upper.name = shape_name(ch);
+     upper.number = ch as u16;
+diff -ruN caddyrust/src/render/text_draw.rs caddyrust-changed/src/render/text_draw.rs
+--- caddyrust/src/render/text_draw.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/text_draw.rs	2026-12-27 08:30:55
+@@ -27,7 +27,7 @@
+ impl GlyphLabel<'_> {
+     /// Text between two points: *aligned* (3) keeps the proportions of the
+     /// letters, *fit* (5) their height.
+-    fn spans_two_points(&self) -> bool {
++    pub(crate) fn spans_two_points(&self) -> bool {
+         matches!(self.horizontal, 3 | 5)
+             && self.use_alignment
+             && (self.alignment - self.insertion).length() > 1e-9
+@@ -44,7 +44,7 @@
+ 
+ impl Rule {
+     /// Height of the line above the baseline, in text heights.
+-    fn height(self) -> f64 {
++    pub(super) fn height(self) -> f64 {
+         match self {
+             Rule::Under => -0.2,
+             Rule::Over => 1.2,
+@@ -236,12 +236,14 @@
+ /// more letters than anything else, so a stroke is allocated once, at its final
+ /// size and place, and all steps from font units to the drawing are folded into
+ /// one origin and two axes.
++///
++/// Returns where the letters stand.
+ pub(crate) fn place_label(
+     font: &ShapeFont,
+     label: &GlyphLabel<'_>,
+     transform: &Transform,
+     mut each: impl FnMut(Vec<Vector3>),
+-) {
++) -> Placed {
+     let mut width_factor = if label.width_factor == 0.0 {
+         1.0
+     } else {
+@@ -324,16 +326,14 @@
+     let baseline = transform.apply(anchor) + up * shift_y;
+ 
+     let mut cursor = 0.0;
+-    let mut stops = Vec::new();
++    let mut stops = Vec::with_capacity(text.len() + 1);
+     for letter in glyphs {
+         let start = baseline + right * (cursor + shift_x + letter.before * width_factor);
+         let (x, y) = (right * (letter.across * width_factor), up * letter.unit);
+         for stroke in letter.strokes {
+             each(stroke.iter().map(|point| start + x * point.x + y * point.y).collect());
+         }
+-        if !rules.is_empty() {
+-            stops.push(cursor);
+-        }
++        stops.push(cursor);
+         cursor += letter.advance * width_factor;
+     }
+     stops.push(cursor);
+@@ -344,6 +344,22 @@
+         };
+         each(vec![at(from), at(to)]);
+     }
++    Placed {
++        text: text.replace('\r', ""),
++        start: baseline + right * shift_x,
++        along: right,
++        up,
++        stops: stops.into_iter().map(|stop| stop as f32).collect(),
++    }
++}
++
++/// Where the letters of a label stand, see [`Label`](super::scene::Label).
++pub(crate) struct Placed {
++    pub text: String,
++    pub start: Vector3,
++    pub along: Vector3,
++    pub up: Vector3,
++    pub stops: Vec<f32>,
+ }
+ 
+ /// Width from the pen's start to the right edge of the last ink, in heights.
+diff -ruN caddyrust/src/render/ttf_atlas.rs caddyrust-changed/src/render/ttf_atlas.rs
+--- caddyrust/src/render/ttf_atlas.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/ttf_atlas.rs	2026-12-27 08:30:55
+@@ -24,7 +24,7 @@
+     runs: &[GlyphRun],
+     view: &View,
+     viewport_px: (u32, u32),
+-    mut font_at: impl FnMut(&std::path::Path) -> Option<fontdue::Font>,
++    mut font_at: impl FnMut(&std::path::Path) -> Option<std::sync::Arc<fontdue::Font>>,
+ ) -> BuiltAtlas {
+     if runs.is_empty() {
+         return BuiltAtlas {
+@@ -41,8 +41,12 @@
+     let mut quads = Vec::new();
+     let pixels_per_world = viewport_px.1.max(1) as f64 / view.height.max(1e-6);
+     let mut fonts = Vec::new();
+-    let mut rasterized: std::collections::HashMap<(usize, char, u32), (fontdue::Metrics, Vec<u8>)> =
+-        std::collections::HashMap::new();
++    // A character of one font and size is put into the atlas once, however often
++    // it is written. `None` when it did not fit.
++    let mut rasterized: std::collections::HashMap<
++        (usize, char, u32),
++        (fontdue::Metrics, Option<(u32, u32)>),
++    > = std::collections::HashMap::new();
+     for run in runs {
+         let key = font_key(run);
+         if !fonts.iter().any(|(path, _)| path == &key) {
+@@ -57,41 +61,43 @@
+         // Keep the raster atlas within a useful size range, but map its pixels
+         // back to the requested world-space text height.  Using the viewport
+         // scale here after clamping makes small text grow and large text shrink.
+-        let pixel_height = (run.height * pixels_per_world).clamp(4.0, 96.0) as f32;
+-        let world_per_raster_pixel = run.height / pixel_height.max(1.0) as f64;
++        let pixel_height = (run.em * pixels_per_world).clamp(4.0, 256.0) as f32;
++        let world_per_raster_pixel = run.em / pixel_height.max(1.0) as f64;
+         let mut placed = Vec::new();
+         let width_factor = run.width_factor.abs();
+         let mut advance = 0.0f32;
+         for ch in run.text.chars() {
+             let key = (font_index, ch, pixel_height.to_bits());
+-            let (metrics, bitmap) = rasterized
+-                .entry(key)
+-                .or_insert_with(|| font.rasterize(ch, pixel_height));
+-            let metrics = *metrics;
+-            if metrics.width == 0 || metrics.height == 0 {
+-                advance += metrics.advance_width * width_factor as f32;
+-                continue;
++            let (metrics, place) = *rasterized.entry(key).or_insert_with(|| {
++                let (metrics, bitmap) = font.rasterize(ch, pixel_height);
++                if metrics.width == 0 || metrics.height == 0 {
++                    return (metrics, None);
++                }
++                if cursor_x + metrics.width as u32 + 1 >= size {
++                    cursor_x = 1;
++                    cursor_y += row_height + 1;
++                    row_height = 0;
++                }
++                if cursor_y + metrics.height as u32 + 1 >= size {
++                    return (metrics, None);
++                }
++                let place = (cursor_x, cursor_y);
++                blit(
++                    &mut pixels,
++                    size,
++                    place.0,
++                    place.1,
++                    bitmap.as_slice(),
++                    metrics.width,
++                    metrics.height,
++                );
++                cursor_x += metrics.width as u32 + 1;
++                row_height = row_height.max(metrics.height as u32);
++                (metrics, Some(place))
++            });
++            if let Some((x, y)) = place {
++                placed.push((x, y, metrics, advance));
+             }
+-            if cursor_x + metrics.width as u32 + 1 >= size {
+-                cursor_x = 1;
+-                cursor_y += row_height + 1;
+-                row_height = 0;
+-            }
+-            if cursor_y + metrics.height as u32 + 1 >= size {
+-                break;
+-            }
+-            blit(
+-                &mut pixels,
+-                size,
+-                cursor_x,
+-                cursor_y,
+-                bitmap.as_slice(),
+-                metrics.width,
+-                metrics.height,
+-            );
+-            placed.push((cursor_x, cursor_y, metrics, advance));
+-            cursor_x += metrics.width as u32 + 1;
+-            row_height = row_height.max(metrics.height as u32);
+             advance += metrics.advance_width * width_factor as f32;
+         }
+         let width = advance as f64 * world_per_raster_pixel;
+@@ -206,7 +212,7 @@
+         let path = run.font_path.clone();
+         let atlas = build_atlas(std::slice::from_ref(run), view, viewport_px, move |_| {
+             let bytes = std::fs::read(&path).ok()?;
+-            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
++            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok().map(std::sync::Arc::new)
+         });
+         let quad = atlas.quads.first().expect("test glyph was not rasterized");
+         let min = quad
+@@ -232,6 +238,7 @@
+             anchor: Vector3::ZERO,
+             rotation: 0.0,
+             height: 10.0,
++            em: 10.0,
+             width_factor: 1.0,
+             horizontal: 0,
+             vertical: 0,
+diff -ruN caddyrust/src/render/visual_style.rs caddyrust-changed/src/render/visual_style.rs
+--- caddyrust/src/render/visual_style.rs	2026-12-27 08:06:59
++++ caddyrust-changed/src/render/visual_style.rs	2026-12-27 08:30:55
+@@ -152,6 +152,8 @@
+     Phong,
+     /// Gooch warm-to-cool shading. Conceptual.
+     Gooch,
++    /// Light from beside the camera, so that every side seen is lit. Imported meshes.
++    Headlight,
+ }
+ 
+ /// The display recipe a viewport or a named visual style resolves to.
